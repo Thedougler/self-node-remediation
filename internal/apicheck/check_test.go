@@ -1,16 +1,23 @@
 package apicheck
 
 import (
+	"context"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	selfNodeRemediation "github.com/medik8s/self-node-remediation/v5/api"
+	"github.com/medik8s/self-node-remediation/v5/internal/peerhealth"
 	snrwebhook "github.com/medik8s/self-node-remediation/v5/internal/webhook/v1alpha1"
 )
 
@@ -80,4 +87,46 @@ var _ = Describe("ApiConnectivityCheck", func() {
 		})
 
 	})
+
+	Describe("getHealthStatusFromPeer", func() {
+		It("sends the peer a boot time derived from the uptime sampled during the request", func() {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			Expect(err).ToNot(HaveOccurred())
+			peer := &recordingPeer{requests: make(chan *peerhealth.HealthRequest, 1)}
+			server := grpc.NewServer()
+			peerhealth.RegisterPeerHealthServer(server, peer)
+			go func() {
+				_ = server.Serve(listener)
+			}()
+			DeferCleanup(server.Stop)
+
+			apiCheck.clientCreds = insecure.NewCredentials()
+			apiCheck.config.PeerHealthPort = listener.Addr().(*net.TCPAddr).Port
+			apiCheck.config.PeerDialTimeout = 5 * time.Second
+			apiCheck.getUptime = func() (time.Duration, error) { return 7 * time.Second, nil }
+
+			results := make(chan selfNodeRemediation.HealthCheckResponseCode, 1)
+			before := time.Now()
+			apiCheck.getHealthStatusFromPeer(corev1.PodIP{IP: "127.0.0.1"}, results)
+			after := time.Now()
+
+			var req *peerhealth.HealthRequest
+			Eventually(peer.requests).Should(Receive(&req))
+			// the boot time is the sample time minus the 7s uptime; the sample lies between before and after
+			Expect(req.GetBootTimeUnixNano()).To(BeNumerically(">=", before.Add(-7*time.Second).UnixNano()))
+			Expect(req.GetBootTimeUnixNano()).To(BeNumerically("<=", after.Add(-7*time.Second).UnixNano()))
+		})
+	})
+
 })
+
+// recordingPeer records the HealthRequest it receives and answers healthy
+type recordingPeer struct {
+	peerhealth.UnimplementedPeerHealthServer
+	requests chan *peerhealth.HealthRequest
+}
+
+func (p *recordingPeer) IsHealthy(_ context.Context, req *peerhealth.HealthRequest) (*peerhealth.HealthResponse, error) {
+	p.requests <- req
+	return &peerhealth.HealthResponse{}, nil
+}

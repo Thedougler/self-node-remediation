@@ -42,6 +42,7 @@ type ApiConnectivityCheck struct {
 	clientCreds            credentials.TransportCredentials
 	mutex                  sync.Mutex
 	controlPlaneManager    *controlplane.Manager
+	getUptime              func() (time.Duration, error)
 }
 
 type ApiConnectivityCheckConfig struct {
@@ -69,6 +70,7 @@ func New(config *ApiConnectivityCheckConfig, controlPlaneManager *controlplane.M
 		mutex:                  sync.Mutex{},
 		controlPlaneManager:    controlPlaneManager,
 		timeOfLastPeerResponse: time.Now(),
+		getUptime:              utils.GetLinuxUptime,
 	}
 }
 
@@ -402,9 +404,22 @@ func (c *ApiConnectivityCheck) getHealthStatusFromPeer(endpointIp corev1.PodIP, 
 	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout)
 	defer cancel()
 
+	// The boot time lets the peer tell a SNR that predates our current boot from one that still needs fencing.
+	// It is derived from a time sampled before reading the uptime, because the uptime is rounded up and so can
+	// only move the boot time earlier, which is the conservative direction. Without the boot time (0) the peer
+	// reports every matching SNR as unhealthy.
+	var bootTimeUnixNano int64
+	sampleTime := time.Now()
+	if uptime, err := c.getUptime(); err != nil {
+		logger.Error(err, "failed to get uptime, not sending a boot time to the peer")
+	} else {
+		bootTimeUnixNano = sampleTime.Add(-uptime).UnixNano()
+	}
+
 	resp, err := phClient.IsHealthy(ctx, &peerhealth.HealthRequest{
-		NodeName:    c.config.MyNodeName,
-		MachineName: c.config.MyMachineName,
+		NodeName:         c.config.MyNodeName,
+		MachineName:      c.config.MyMachineName,
+		BootTimeUnixNano: bootTimeUnixNano,
 	})
 	if err != nil {
 		logger.Error(err, "failed to read health response from peer")

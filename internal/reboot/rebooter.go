@@ -12,6 +12,9 @@ import (
 
 const TimeToAssumeRebootHasStarted = time.Second * 30
 
+// errSoftwareRebootDisabled is returned when a software reboot is needed but IS_SOFTWARE_REBOOT_ENABLED is false
+var errSoftwareRebootDisabled = errors.New("software reboot is disabled")
+
 type Rebooter interface {
 	// Reboot triggers a node reboot
 	Reboot() error
@@ -55,10 +58,10 @@ func (r *watchdogRebooter) Reboot() error {
 	if r.wd == nil {
 		r.log.Info("no watchdog is present on this host, trying software reboot")
 		//we couldn't init a watchdog so far but requested to be rebooted. we issue a software reboot
-		return r.softwareRebootHook()
+		return r.softwareRebootIfEnabled()
 	} else if r.wd.Status() == watchdog.Malfunction {
 		r.log.Info("watchdog is malfunctioning on this host, trying software reboot")
-		return r.softwareRebootHook()
+		return r.softwareRebootIfEnabled()
 	}
 
 	//Watch dog is rebooting, wait to make sure watchdog is rebooting properly otherwise intervene with software reboot
@@ -66,12 +69,18 @@ func (r *watchdogRebooter) Reboot() error {
 	case watchdog.Triggered:
 		r.log.Info("watchdog is triggered, waiting for watchdog reboot to commence")
 		if r.isWatchdogRebootStuck() {
-			return r.softwareRebootHook()
+			err := r.softwareRebootIfEnabled()
+			if errors.Is(err, errSoftwareRebootDisabled) {
+				// the armed watchdog is still counting down and is the only reboot allowed
+				r.log.Info("watchdog reboot is stuck but software reboot is disabled, leaving the reboot to the watchdog")
+				return nil
+			}
+			return err
 		}
 		return nil
 	case watchdog.Disarmed:
 		r.log.Info("watchdog failed to start, trying software reboot")
-		return r.softwareRebootHook()
+		return r.softwareRebootIfEnabled()
 	case watchdog.Armed:
 		// we stop feeding the watchdog for a reboot
 		r.wd.Stop()
@@ -82,6 +91,21 @@ func (r *watchdogRebooter) Reboot() error {
 		r.log.Error(err, err.Error(), "watchDog status", r.wd.Status())
 		return err
 	}
+}
+
+// softwareRebootIfEnabled runs the software reboot unless IS_SOFTWARE_REBOOT_ENABLED forbids it.
+// It returns errSoftwareRebootDisabled when software reboot is disabled, and the parse error when the setting is invalid.
+func (r *watchdogRebooter) softwareRebootIfEnabled() error {
+	enabled, err := watchdog.IsSoftwareRebootEnabled()
+	if err != nil {
+		r.log.Error(err, "can't determine whether software reboot is enabled, not rebooting by software")
+		return err
+	}
+	if !enabled {
+		r.log.Info("software reboot is disabled, not rebooting by software")
+		return errSoftwareRebootDisabled
+	}
+	return r.softwareRebootHook()
 }
 
 // softwareReboot attempts multiple reboot methods in order, stopping at the
@@ -107,12 +131,15 @@ func (r *watchdogRebooter) softwareReboot() error {
 	return nil
 }
 
+// isWatchdogRebootStuck returns true when the watchdog reboot did not commence in the time the armed watchdog
+// needs to fire after its last feed, plus the time to assume the reboot has started.
 func (r *watchdogRebooter) isWatchdogRebootStuck() bool {
 	lastFoodTime := r.wd.LastFoodTime()
 	timeElapsedSinceLastFeed := time.Now().Sub(lastFoodTime)
+	maxTimeToRebootStart := r.wd.GetTimeout() + TimeToAssumeRebootHasStarted
 	var isStuck bool
-	if isStuck = timeElapsedSinceLastFeed > TimeToAssumeRebootHasStarted; isStuck {
-		r.log.Info("watchdog reboot is stuck, too long has passed since last feed time", "time passed since last feed", timeElapsedSinceLastFeed)
+	if isStuck = timeElapsedSinceLastFeed > maxTimeToRebootStart; isStuck {
+		r.log.Info("watchdog reboot is stuck, too long has passed since last feed time", "time passed since last feed", timeElapsedSinceLastFeed, "max time", maxTimeToRebootStart)
 	}
 
 	return isStuck
